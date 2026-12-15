@@ -1253,6 +1253,7 @@ from gateway.platforms.base import (
     MessageEvent,
     MessageType,
     _reply_anchor_for_event,
+    is_no_response as _is_no_response,
     merge_pending_message_event,
 )
 from gateway.restart import (
@@ -3774,6 +3775,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not busy_ack_enabled:
             logger.debug("Busy ack suppressed for session %s", session_key)
             return True  # input still processed, just no ack sent
+        if getattr(event, "bot_addressed", None) is False:
+            logger.debug("Busy ack suppressed for un-addressed message in session %s", session_key)
+            return True
 
         # Debounce: only send an acknowledgment once every 30 seconds per session
         # to avoid spamming the user when they send multiple messages quickly
@@ -8898,6 +8902,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 last_prompt_tokens=agent_result.get("last_prompt_tokens", 0),
             )
 
+            if not agent_result.get("failed") and _is_no_response(response):
+                logger.info(
+                    "Agent chose not to respond (no-response sentinel): platform=%s chat=%s",
+                    _platform_name, source.chat_id or "unknown",
+                )
+                return None
+
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))
             if self._should_send_voice_reply(event, response, agent_messages, already_sent=_already_sent):
@@ -13985,6 +13996,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
                 if not _run_still_current():
+                    return
+                if not already_streamed and _is_no_response(text):
                     return
                 if _stream_consumer is not None:
                     if already_streamed:

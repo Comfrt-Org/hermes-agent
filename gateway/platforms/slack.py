@@ -42,6 +42,7 @@ from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
     MessageType,
+    NO_RESPONSE_SENTINEL,
     ProcessingOutcome,
     SendResult,
     SUPPORTED_DOCUMENT_TYPES,
@@ -49,6 +50,21 @@ from gateway.platforms.base import (
     resolve_proxy_url,
     safe_url_for_log,
     cache_document_from_bytes,
+)
+
+_USER_MENTION_RE = re.compile(r"<@([UW][A-Z0-9]+)(?:\|([^>]+))?>")
+
+_NOT_ADDRESSED_THREAD_PROMPT = (
+    "[Thread etiquette] This Slack thread message did NOT @mention you. "
+    "Other people in the thread may be talking to each other, not to you. "
+    "Any @name in the message is another person, never you; a message that "
+    "@mentions someone else is for them. Reply with exactly "
+    f"{NO_RESPONSE_SENTINEL} and nothing else (it will not be posted) when the "
+    "message is aimed at someone else, is a side conversation between people, "
+    "is a thank-you / acknowledgement / reaction (\"great, thanks!\", \"lol\"), "
+    "or asks you to stop replying or be quiet. Only write a normal reply when "
+    "the message is clearly directed at you or is a direct follow-up to your "
+    "own last answer. When unsure, stay quiet."
 )
 
 
@@ -1755,6 +1771,24 @@ class SlackAdapter(BasePlatformAdapter):
             self._user_name_cache[user_id] = user_id
             return user_id
 
+    async def _humanize_user_mentions(self, text: str, chat_id: str = "") -> str:
+        """Rewrite ``<@U123>`` / ``<@U123|name>`` mentions as ``@Display Name``.
+
+        The bot's own mention is stripped before this runs, so any remaining
+        mention refers to someone else; raw IDs leave the model unable to tell.
+        """
+        if not text or "<@" not in text:
+            return text
+        matches = list(_USER_MENTION_RE.finditer(text))
+        if not matches:
+            return text
+        names = {}
+        for m in matches:
+            uid = m.group(1)
+            if uid not in names:
+                names[uid] = m.group(2) or await self._resolve_user_name(uid, chat_id=chat_id)
+        return _USER_MENTION_RE.sub(lambda m: f"@{names[m.group(1)]}", text)
+
     async def send_image_file(
         self,
         chat_id: str,
@@ -3065,6 +3099,8 @@ class SlackAdapter(BasePlatformAdapter):
                     for t in to_remove:
                         self._mentioned_threads.discard(t)
 
+        text = await self._humanize_user_mentions(text, channel_id)
+
         # When entering a thread for the first time (no existing session),
         # fetch thread context so the agent understands the conversation.
         if is_thread_reply and not self._has_active_session_for_thread(
@@ -3308,6 +3344,15 @@ class SlackAdapter(BasePlatformAdapter):
             None,
         )
 
+        _bot_addressed = None
+        if not is_dm and bot_uid and is_thread_reply and not is_mentioned:
+            _bot_addressed = False
+            _channel_prompt = (
+                f"{_channel_prompt}\n\n{_NOT_ADDRESSED_THREAD_PROMPT}"
+                if _channel_prompt
+                else _NOT_ADDRESSED_THREAD_PROMPT
+            )
+
         # Extract reply context if this message is a thread reply.
         # Mirrors the Telegram/Discord implementations so that gateway.run
         # can inject a `[Replying to: "..."]` prefix when the parent is not
@@ -3339,6 +3384,7 @@ class SlackAdapter(BasePlatformAdapter):
             channel_prompt=_channel_prompt,
             reply_to_text=reply_to_text,
             auto_skill=_auto_skill,
+            bot_addressed=_bot_addressed,
         )
 
         # Only react when bot is directly addressed (DM or @mention).
