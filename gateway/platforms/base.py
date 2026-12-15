@@ -1409,6 +1409,19 @@ class ProcessingOutcome(Enum):
     CANCELLED = "cancelled"
 
 
+# Reply sentinel the agent emits to deliberately stay silent (e.g. a Slack
+# thread side-conversation that wasn't addressed to the bot).  Any reply
+# containing it is dropped before delivery.
+NO_RESPONSE_SENTINEL = "<no-response>"
+
+
+def is_no_response(text: Any) -> bool:
+    """Return True when ``text`` carries the no-response sentinel."""
+    if not text or not isinstance(text, str):
+        return False
+    return NO_RESPONSE_SENTINEL in text.lower()
+
+
 @dataclass
 class MessageEvent:
     """
@@ -1458,6 +1471,11 @@ class MessageEvent:
     # from ``text`` so the sender-prefix logic in run.py can operate on the
     # trigger message alone, then prepend this context afterward.
     channel_context: Optional[str] = None
+
+    # False when the adapter knows the message was not directed at the bot
+    # (e.g. an un-mentioned Slack thread follow-up).  None means unknown /
+    # not applicable, so only an explicit False changes behaviour.
+    bot_addressed: Optional[bool] = None
     
     # Internal flag — set for synthetic events (e.g. background process
     # completion notifications) that must bypass user authorization checks.
@@ -1621,6 +1639,11 @@ def merge_pending_message_event(
     """
     existing = pending_messages.get(session_key)
     if existing:
+        # A merged turn is addressed if any part of it was; drop the
+        # not-addressed prompt so the bot answers the addressed part.
+        if getattr(existing, "bot_addressed", None) is False and event.bot_addressed is not False:
+            existing.bot_addressed = event.bot_addressed
+            existing.channel_prompt = event.channel_prompt
         existing_is_photo = getattr(existing, "message_type", None) == MessageType.PHOTO
         incoming_is_photo = event.message_type == MessageType.PHOTO
         existing_has_media = bool(existing.media_urls)
@@ -4134,6 +4157,13 @@ class BasePlatformAdapter(ABC):
                     "[%s] Suppressing stale response for interrupted session %s",
                     self.name,
                     session_key,
+                )
+                response = None
+            if is_no_response(response):
+                logger.info(
+                    "[%s] Dropping no-response sentinel reply for %s",
+                    self.name,
+                    event.source.chat_id,
                 )
                 response = None
             if not response:
